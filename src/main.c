@@ -75,7 +75,7 @@ static void send_task(void *arg)
         message.data[7] = ' ';
         message.flags = TWAI_MSG_FLAG_NONE;
 
-        esp_err_t res = twai_transmit(&message, pdMS_TO_TICKS(1000));
+        esp_err_t res = twai_transmit(&message, pdMS_TO_TICKS(900));
         if (res == ESP_OK) {
             ESP_LOGI(TAG, "Wyslano wiadomosc");
         } else {
