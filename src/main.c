@@ -1,102 +1,123 @@
+#include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
-#include "driver/twai.h"
+#include "can_driver.h"
 
-#define TAG "TWAI_EXAMPLE"
+static const char *TAG = "MAIN";
 
-// Piny ESP32 podłączone do transceivera CAN
-#define TX_GPIO_NUM 22
-#define RX_GPIO_NUM 23
+#define TX_GPIO_NUM   22
+#define RX_GPIO_NUM   23
 
-static void twai_init(void)
-{
-    twai_general_config_t g_config =
-        TWAI_GENERAL_CONFIG_DEFAULT(TX_GPIO_NUM, RX_GPIO_NUM, TWAI_MODE_NORMAL);
-    twai_timing_config_t t_config  = TWAI_TIMING_CONFIG_500KBITS();           // 500 kbps
-    twai_filter_config_t f_config  = TWAI_FILTER_CONFIG_ACCEPT_ALL();         // odbieraj wszystkie ID
+// ─────────────────────────────────────────────────────────────────
+//  Wspólna konfiguracja bit timing: 500 kbit/s, APB=80 MHz
+//  Baud = 80MHz / (8 * (1 + 15 + 4)) = 500 000 bit/s
+// ─────────────────────────────────────────────────────────────────
+static const can_driver_config_t can_cfg = {
+    .tx_gpio = TX_GPIO_NUM,
+    .rx_gpio = RX_GPIO_NUM,
+    .brp     = 8,
+    .tseg1   = 15,
+    .tseg2   = 4,
+    .sjw     = 3,
+};
 
-    if (twai_driver_install(&g_config, &t_config, &f_config) != ESP_OK) {
-        ESP_LOGE(TAG, "Instalacja sterownika TWAI nie powiodla sie");
-        return;
-    }
-
-    if (twai_start() != ESP_OK) {
-        ESP_LOGE(TAG, "Start TWAI nie powiodl sie");
-        return;
-    }
-
-    ESP_LOGI(TAG, "TWAI gotowy!");
-}
-
-#ifdef ROLE_ODBIORNIK
-
-static void receive_task(void *arg)
-{
-    twai_message_t message;
-
-    ESP_LOGI(TAG, "JESTEM ODBIORNIK");
-
-    while (1) {
-        esp_err_t res = twai_receive(&message, pdMS_TO_TICKS(1000));
-        if (res == ESP_OK) {
-            ESP_LOGI(TAG, "Odebrano ID: 0x%X", message.identifier);
-            ESP_LOGI(TAG, "DLC: %d", message.data_length_code);
-            ESP_LOGI(TAG, "Dane: %.*s",
-                     message.data_length_code, (char *)message.data);
-        } else if (res == ESP_ERR_TIMEOUT) {
-            ESP_LOGW(TAG, "Timeout - brak ramki");
-        } else {
-            ESP_LOGE(TAG, "Blad twai_receive, err=0x%x", res);
-        }
-    }
-}
-
-#endif // ROLE_ODBIORNIK
-
+// ─────────────────────────────────────────────────────────────────
+//  NADAJNIK
+// ─────────────────────────────────────────────────────────────────
 #ifdef ROLE_NADAJNIK
-
-static void send_task(void *arg)
-{
-    twai_message_t message;
-
-    ESP_LOGI(TAG, "JESTEM NADAJNIK");
-
-    while (1) {
-        message.identifier = 0x123;           // ID ramki CAN
-        message.data_length_code = 8;         // liczba bajtow danych (0-8)
-        message.data[0] = 'H';
-        message.data[1] = 'e';
-        message.data[2] = 'l';
-        message.data[3] = 'l';
-        message.data[4] = 'o';
-        message.data[5] = '!';
-        message.data[6] = ' ';
-        message.data[7] = ' ';
-        message.flags = TWAI_MSG_FLAG_NONE;
-
-        esp_err_t res = twai_transmit(&message, pdMS_TO_TICKS(900));
-        if (res == ESP_OK) {
-            ESP_LOGI(TAG, "Wyslano wiadomosc");
-        } else {
-            ESP_LOGE(TAG, "Blad wysylania, err=0x%x", res);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(1000));      // co 1 s
-    }
-}
-
-#endif // ROLE_NADAJNIK
 
 void app_main(void)
 {
-    twai_init();
+    ESP_LOGI(TAG, "=== NADAJNIK – CAN bare-metal driver ===");
 
-#ifdef ROLE_NADAJNIK
-    xTaskCreate(send_task, "send_task", 4096, NULL, 5, NULL);
-#endif
+    esp_err_t ret = can_driver_init(&can_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Inicjalizacja CAN nieudana: %s", esp_err_to_name(ret));
+        return;
+    }
 
-#ifdef ROLE_ODBIORNIK
-    xTaskCreate(receive_task, "receive_task", 4096, NULL, 5, NULL);
-#endif
+    uint8_t counter = 0;
+
+    while (1) {
+        can_frame_t frame = {
+            .id  = 0x123,
+            .dlc = 8,
+            .rtr = false,
+            .data = {
+                counter,
+                counter + 1,
+                counter + 2,
+                counter + 3,
+                0xDE, 0xAD, 0xBE, 0xEF
+            }
+        };
+
+        ESP_LOGI(TAG, "TX: ID=0x%03X  data=[%02X %02X %02X %02X %02X %02X %02X %02X]",
+                 frame.id,
+                 frame.data[0], frame.data[1], frame.data[2], frame.data[3],
+                 frame.data[4], frame.data[5], frame.data[6], frame.data[7]);
+
+        esp_err_t err = can_driver_transmit(&frame, 100);
+
+        if (err == CAN_DRV_OK) {
+            ESP_LOGI(TAG, "TX complete OK (counter=%d)", counter);
+        } else if (err == CAN_DRV_ERR_BUS_OFF) {
+            ESP_LOGE(TAG, "TX FAILED: bus-off! STATUS=0x%02lX",
+                     can_driver_get_status());
+        } else if (err == CAN_DRV_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "TX TIMEOUT! STATUS=0x%02lX",
+                     can_driver_get_status());
+        }
+
+        counter++;
+        vTaskDelay(pdMS_TO_TICKS(1000));  // wysyłaj co 1 sekundę
+    }
 }
+
+#endif  // ROLE_NADAJNIK
+
+// ─────────────────────────────────────────────────────────────────
+//  ODBIORNIK
+// ─────────────────────────────────────────────────────────────────
+#ifdef ROLE_ODBIORNIK
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "=== ODBIORNIK – CAN bare-metal driver ===");
+
+    esp_err_t ret = can_driver_init(&can_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Inicjalizacja CAN nieudana: %s", esp_err_to_name(ret));
+        return;
+    }
+
+    ESP_LOGI(TAG, "Oczekuję na ramki CAN...");
+
+    while (1) {
+        can_frame_t frame;
+        memset(&frame, 0, sizeof(frame));
+
+        esp_err_t err = can_driver_receive(&frame, 2000);  // timeout 2s
+
+        if (err == CAN_DRV_OK) {
+            ESP_LOGI(TAG, "RX: ID=0x%03X  DLC=%d  RTR=%d",
+                     frame.id, frame.dlc, frame.rtr);
+            if (!frame.rtr && frame.dlc > 0) {
+                printf("    data: ");
+                for (int i = 0; i < frame.dlc; i++) {
+                    printf("%02X ", frame.data[i]);
+                }
+                printf("\n");
+            }
+        } else if (err == CAN_DRV_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "RX timeout – brak ramki przez 2s (STATUS=0x%02lX)",
+                     can_driver_get_status());
+        } else if (err == CAN_DRV_ERR_OVERFLOW) {
+            ESP_LOGE(TAG, "RX FIFO overflow!");
+        }
+    }
+}
+
+#endif  // ROLE_ODBIORNIK
